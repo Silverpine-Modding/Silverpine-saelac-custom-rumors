@@ -2,6 +2,15 @@
 
 Developed by Saelac with assistance from ChatGPT.
 
+## 1.6.5
+
+- NPC-to-NPC reaction memories now keep only the first response line, cutting
+  at a newline before whitespace normalization. Leading blank padding is
+  ignored, and multiple sentences on the first line are retained.
+- Trailing lines such as "Emotion: worried" no longer enter either NPC's
+  reaction memory. Validation applies to the retained memory text, while the
+  full response remains in the diagnostic log.
+
 ## 1.6.4
 
 - Fixed valid NPC-to-NPC rumor reactions being rejected merely because they

@@ -4,7 +4,7 @@ Custom Rumors is a BepInEx 5 plugin for Silverpine 1.7.3 that makes the NPC
 rumor system configurable. It owns the cross-faction rumor override formerly
 included in Dynamic NPC Relationships.
 
-**Current version:** 1.6.4
+**Current version:** 1.6.5
 
 ## Features
 
@@ -71,6 +71,11 @@ Narrated or observer-aware output is stripped or rejected and retried instead
 of being written unfiltered to memory. Reactions may contain multiple
 sentences and do not need first-person pronouns such as "I", "me", or "my".
 Natural direct replies such as "Thank you for the warning, Brier." are valid.
+Only the first response line is validated and saved in both NPCs' rumor
+memories; any subsequent lines, such as "Emotion: worried", are discarded
+from the memory text. Leading blank padding is ignored. Multiple sentences
+on the retained line are allowed. The full response remains available in the
+diagnostic log.
 When Silverpine applies an NPC-specific word cap to normal
 conversation for the active model, the same cap is applied to that NPC's rumor
 reaction; no separate character cap is imposed.

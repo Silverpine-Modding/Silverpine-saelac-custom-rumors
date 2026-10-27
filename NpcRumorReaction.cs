@@ -51,6 +51,7 @@ internal static class NpcRumorReaction
             int? normalConversationWordCap =
                 GetNormalConversationWordCap(recipient);
             string response = "";
+            string responseForLog = "";
             string rejectionReason = "no response was generated";
             for (int attempt = 1; attempt <= MaximumAttempts; attempt++)
             {
@@ -73,6 +74,8 @@ internal static class NpcRumorReaction
                         out response,
                         out rejectionReason))
                 {
+                    responseForLog = NormalizeResponseText(
+                        rawResponse, recipientName);
                     break;
                 }
 
@@ -107,7 +110,7 @@ internal static class NpcRumorReaction
             Plugin.Log.LogInfo(
                 "NPC rumor reaction: " + recipientName + " reacted to "
                 + sourceName + "'s rumor \"" + rumor + "\" with \""
-                + response + "\"");
+                + responseForLog + "\"");
         }
         catch (Exception exception)
         {
@@ -165,22 +168,14 @@ internal static class NpcRumorReaction
         if (string.IsNullOrWhiteSpace(rawResponse))
             return false;
 
-        string normalized = ForcedRumorDelivery.NormalizeText(rawResponse);
-        normalized = Regex.Replace(normalized, @"\*[^*]*\*", " ");
-        normalized = Regex.Replace(normalized, @"\s+", " ").Trim();
-        normalized = Regex.Replace(
-            normalized,
-            @"^" + Regex.Escape(recipientName) + @"\s*:\s*",
-            "",
-            RegexOptions.IgnoreCase).Trim();
-        if (normalized.Length >= 2
-            && ((normalized[0] == '"' && normalized[^1] == '"')
-                || (normalized[0] == '“' && normalized[^1] == '”')))
-        {
-            normalized = normalized.Substring(1, normalized.Length - 2)
-                .Trim();
-        }
-
+        // Cut the memory text before whitespace cleanup erases line boundaries.
+        // Ignore leading blank padding, but retain only the first response line.
+        string firstLine = rawResponse.Trim();
+        int newline = firstLine.IndexOfAny(
+            new[] { '\r', '\n', '\u0085', '\u2028', '\u2029' });
+        if (newline >= 0)
+            firstLine = firstLine.Substring(0, newline);
+        string normalized = NormalizeResponseText(firstLine, recipientName);
         if (normalized.Length == 0)
             return false;
         if (normalized.Contains('*')
@@ -212,6 +207,29 @@ internal static class NpcRumorReaction
         response = normalized;
         rejectionReason = "";
         return true;
+    }
+
+    private static string NormalizeResponseText(
+        string rawResponse,
+        string recipientName)
+    {
+        string normalized = ForcedRumorDelivery.NormalizeText(rawResponse);
+        normalized = Regex.Replace(normalized, @"\*[^*]*\*", " ");
+        normalized = Regex.Replace(normalized, @"\s+", " ").Trim();
+        normalized = Regex.Replace(
+            normalized,
+            @"^" + Regex.Escape(recipientName) + @"\s*:\s*",
+            "",
+            RegexOptions.IgnoreCase).Trim();
+        if (normalized.Length >= 2
+            && ((normalized[0] == '"' && normalized[^1] == '"')
+                || (normalized[0] == '“' && normalized[^1] == '”')))
+        {
+            normalized = normalized.Substring(1, normalized.Length - 2)
+                .Trim();
+        }
+
+        return normalized;
     }
 
     private static bool ContainsObserverLanguage(string response) =>
