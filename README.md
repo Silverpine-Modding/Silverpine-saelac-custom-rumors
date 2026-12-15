@@ -4,25 +4,24 @@ Custom Rumors is a BepInEx 5 plugin for Silverpine 1.7.3 that makes the NPC
 rumor system configurable. It owns the cross-faction rumor override formerly
 included in Dynamic NPC Relationships.
 
-**Current version:** 1.6.5
+**Current version:** 1.6.6
 
 ## Features
 
 - Enable or disable new rumor generation without deleting queued rumors.
-- Set a per-NPC daily cap for newly chosen rumors, use `-1` for unlimited, or
-  use `0` to disable new rumors,
-  allowing multiple distinct same-day deliveries after multiple conversations.
+- Set a per-NPC daily cap for newly chosen rumors. Use `-1` for unlimited or
+  `0` to disable new rumors. NPCs can still deliver previously queued rumors.
 - Allow newly generated rumors to target NPCs in other factions.
 - Configure the chance that an NPC schedules a rumor-delivery routine.
 - Configure how strongly NPCs avoid delivering rumors while they can see the
   player.
 - Configure inclusive delivery hours, including overnight windows.
-- Keep or remove Silverpine's early-hour exception for Darian.
+- Allow or prevent early deliveries to Darian.
 - Choose the nearest eligible recipient, as in vanilla, or a random eligible
   recipient.
 - Optionally let receiving NPCs privately react to NPC-delivered rumors. Their
-  one-line feeling is stored in rumor memory and written to the BepInEx log,
-  without showing a player notification.
+  reaction goes to both NPCs' memories and the BepInEx log. The player
+  receives no notification about the reaction.
 - Open the single **Custom Rumors** Modding Tools entry and switch between its
   **Settings** and **Rumor Composer** tabs.
 - Select a loaded sender and recipient from searchable dropdowns, type the
@@ -34,22 +33,32 @@ included in Dynamic NPC Relationships.
   the rumor and that feeling are saved to the NPC's rumor memory. **Tell
   Rumor** appears after Silverpine's built-in actions in both menus.
 
-The master `General.Enabled` switch restores vanilla behavior while retaining
-the other values. Settings apply immediately and are stored in:
-
-`BepInEx/config/renegadex.silverpine.customrumors.cfg`
+Turning off `General.Enabled` restores vanilla generation and scheduling,
+hides **Tell Rumor** and prevents new manual deliveries. An existing forced
+delivery can finish. Settings apply immediately. BepInEx saves them in
+`BepInEx/config/renegadex.silverpine.customrumors.cfg`.
 
 Cross-faction targeting affects only rumors generated after the setting is
 enabled. It does not rewrite recipient lists already stored in a save. Acacia
 uses the same faction rule as the other NPCs.
 
-Silverpine already permits an NPC to deliver multiple queued rumors in one day;
-its actual one-per-day restriction is on choosing a new rumor after a
-conversation. `Generation.MaximumRumorsPerNpcPerDay` replaces that gate with an
-adjustable cap from `1` through `100`; `-1` means unlimited and `0` disables new
-rumors. It defaults to `1` so the initial behavior remains vanilla. Counts reset
-with the in-game day and are reconstructed from the NPC's saved same-day
-rumor-decision memories after a save is loaded.
+Silverpine limits how often an NPC can choose a rumor after a conversation.
+`Generation.MaximumRumorsPerNpcPerDay` defaults to `1`. Values from `1` through
+`100` set a daily cap, `-1` allows unlimited choices and `0` disables new
+choices. Only successful automatic choices count. Counts reset at the start of
+each in-game day.
+
+Modding Tools 1.10.0 and later store exact daily counts in each save's
+`.moddingtools` companion file. Keep this file with its matching save when
+copying or restoring a game. Without a matching counter, including on Modding
+Tools 1.9.3, Custom Rumors uses the game's daily flag and surviving decision
+memories. Silverpine keeps only 25 recent happenings per NPC, so older choices
+may be missing from the reconstructed count.
+
+The scheduler uses the first queued rumor with an eligible recipient. Empty
+entries are removed. Sleeping, following or temporarily absent recipients
+stay queued while other deliveries proceed. The overnight window includes
+both endpoints. Darian's early exception applies only to daytime schedules.
 
 Forced rumors use Silverpine's own serializable pass-on-rumor routine. The
 selected sender travels to the selected recipient, performs the normal visible
@@ -63,22 +72,21 @@ manual actions and do not count against
 `Reactions.NpcToNpcReactionsEnabled` defaults to `false`. When enabled, each
 successful NPC-to-NPC delivery asks the receiving NPC for one short,
 in-character feeling about the rumor and adds that reaction to both the
-recipient's and sender's rumor memories. The generated response is also written
-to the BepInEx log. Unlike player-told rumors, NPC-to-NPC reactions never
+recipient's and sender's rumor memories. The generated response also goes to the BepInEx log.
+A recipient handles one reaction at a time. Further private reactions wait
+in order while that NPC is responding to the player or another NPC. Pending
+responses are discarded when loading a save. NPC-to-NPC reactions never
 display a notification or floating text to the player. Reaction generation
 uses a private two-NPC context that excludes the player and bystanders.
 Narrated or observer-aware output is stripped or rejected and retried instead
 of being written unfiltered to memory. Reactions may contain multiple
 sentences and do not need first-person pronouns such as "I", "me", or "my".
 Natural direct replies such as "Thank you for the warning, Brier." are valid.
-Only the first response line is validated and saved in both NPCs' rumor
-memories; any subsequent lines, such as "Emotion: worried", are discarded
-from the memory text. Leading blank padding is ignored. Multiple sentences
-on the retained line are allowed. The full response remains available in the
-diagnostic log.
-When Silverpine applies an NPC-specific word cap to normal
-conversation for the active model, the same cap is applied to that NPC's rumor
-reaction; no separate character cap is imposed.
+For both player and NPC deliveries, reaction memories keep only the first
+spoken line after leading blank lines. Later lines such as "Emotion: worried"
+stay out of memory. Multiple sentences on the retained line are allowed.
+Private NPC replies use Silverpine's normal model-dependent conversation
+word cap. The full normalized private response remains in the diagnostic log.
 
 ## Migration from Dynamic NPC Relationships
 
@@ -116,6 +124,27 @@ Silverpine's native action-menu, targeting, and text-input lifecycles.
 
 ## Build
 
+Use Modding Tools 1.10.0 or later for the build references. The resulting
+plugin also runs with 1.9.3. Run from the game directory.
+
 ```powershell
 dotnet build "Plugin Development/CustomRumors/CustomRumors.csproj" --configuration Release
 ```
+
+## Regression checks
+
+With the game, BepInEx and the sibling Modding Tools source tree installed,
+run these commands from the game directory. The test runner uses Silverpine's
+Mono runtime and a separate test directory. It stubs Unity scene access and
+model replies. It never opens a player save or changes the live config.
+
+```powershell
+dotnet build "Plugin Development/CustomRumors/CustomRumors.csproj" -c Release -p:ModdingToolsProject=UseInstalledDll
+dotnet build "Plugin Development/CustomRumors/Tests/RumorChecks.csproj" -c Release
+dotnet build "Plugin Development/ModdingTools/Tests/RacialTraits/MonoRuntime/Host/Host.csproj" -c Release
+dotnet "Plugin Development/ModdingTools/Tests/RacialTraits/MonoRuntime/Host/bin/Release/net9.0/Host.dll" . "Plugin Development/CustomRumors/Tests/bin/Release/net48/RumorChecks.exe"
+```
+
+The headless host can print Unity internal-call diagnostics for missing
+engine functions. Check the exit code and final assertion count. Verify
+rendering, targeting, pathfinding and live model behavior in Silverpine.

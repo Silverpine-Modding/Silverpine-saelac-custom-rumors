@@ -4,7 +4,6 @@ using BepInEx.Configuration;
 using Silverpine.ModdingTools;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
 namespace SilverpineMods.CustomRumors;
@@ -16,7 +15,16 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
 
     private static CustomRumorsWindow? instance;
 
-    private readonly Vector2 dropdownSize = new(0f, 280f);
+    private readonly List<NpcOption> loadedNpcs = new();
+    private readonly Dictionary<NPCName, NpcOption> options = new();
+    private float nextRosterCheck;
+    private bool initializedSelections;
+    private readonly GUILayoutOption[] npcRowOptions = { GUILayout.Height(46f), GUILayout.ExpandWidth(true) };
+    private GUISkin? skin;
+    private GUIStyle wrappedLabel = null!;
+    private GUIStyle wrappedBox = null!;
+    private GUIStyle wrappedButton = null!;
+    private GUIStyle textAreaStyle = null!;
     private Vector2 settingsScrollPosition;
     private Vector2 composerScrollPosition;
     private Vector2 dropdownScrollPosition;
@@ -55,14 +63,19 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         if (!open)
             return;
 
+        using ModGuiScope scope = ModGui.BeginScaled(DesignWidth, DesignHeight);
         GUI.enabled = true;
         GUI.color = Color.white;
         GUI.backgroundColor = Color.white;
         GUI.depth = -1000;
-
-        using ModGuiScope scope = ModGui.BeginScaled(
-            DesignWidth,
-            DesignHeight);
+        if (skin != GUI.skin)
+        {
+            skin = GUI.skin;
+            wrappedLabel = new GUIStyle(skin.label) { wordWrap = true, stretchWidth = true };
+            wrappedBox = new GUIStyle(skin.box) { wordWrap = true, stretchWidth = true };
+            wrappedButton = new GUIStyle(skin.button) { wordWrap = true, stretchWidth = true };
+            textAreaStyle = new GUIStyle(skin.textArea) { wordWrap = true };
+        }
         Color oldColor = GUI.color;
         GUI.color = new Color(0.055f, 0.045f, 0.075f, 0.995f);
         GUI.DrawTexture(
@@ -114,6 +127,7 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
                 GUILayout.Height(58f)))
         {
             activeTab = WindowTab.ComposeRumor;
+            nextRosterCheck = 0f;
         }
         GUILayout.EndHorizontal();
     }
@@ -191,8 +205,8 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
             ":00");
         DrawToggle(
             "Darian Ignores Earliest Hour",
-            "Preserve Silverpine's exception that lets Darian deliver before "
-                + "the normal start hour.",
+            "Allow rumors addressed to Darian before the normal start hour, "
+                + "except during overnight schedules.",
             Plugin.DarianIgnoresEarliestHour);
         DrawToggle(
             "Prefer Nearest Recipient",
@@ -210,8 +224,12 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
 
     private void DrawComposer()
     {
-        List<NeuralNPC> loadedNpcs = GetLoadedNpcs();
-        EnsureSelections(loadedNpcs);
+        // Use a single roster snapshot between layout and repaint.
+        if (Event.current.type == EventType.Layout && Time.unscaledTime >= nextRosterCheck)
+        {
+            RefreshRoster();
+            nextRosterCheck = Time.unscaledTime + 0.5f;
+        }
 
         composerScrollPosition.x = 0f;
         composerScrollPosition = GUILayout.BeginScrollView(
@@ -236,13 +254,11 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
             DrawNpcDropdown(
                 "NPC passing along the rumor",
                 ref sourceName,
-                loadedNpcs,
                 OpenDropdown.Source);
             GUILayout.Space(10f);
             DrawNpcDropdown(
                 "NPC receiving the rumor",
                 ref targetName,
-                loadedNpcs,
                 OpenDropdown.Target);
 
             GUILayout.BeginHorizontal();
@@ -267,10 +283,6 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
             "Rumor text typed by the player (maximum "
                 + ForcedRumorDelivery.MaximumTextLength + " characters)");
         GUI.SetNextControlName("CustomRumors.ComposerText");
-        GUIStyle textAreaStyle = new(GUI.skin.textArea)
-        {
-            wordWrap = true
-        };
         rumorText = GUILayout.TextArea(
             rumorText,
             ForcedRumorDelivery.MaximumTextLength,
@@ -294,23 +306,27 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
                 + "sleep, and following restrictions for this delivery.";
         GUILayout.Label(
             explanation,
-            WrappedBoxStyle(),
+            wrappedBox,
             GUILayout.MinHeight(80f));
 
         bool previousEnabled = GUI.enabled;
-        GUI.enabled = previousEnabled && loadedNpcs.Count >= 2;
+        if (!Plugin.CustomizationsEnabled.Value)
+            GUILayout.Label("Enable Customizations in Settings to create a rumor.", wrappedLabel);
+        GUI.enabled = previousEnabled && Plugin.CustomizationsEnabled.Value
+            && sourceName.HasValue && targetName.HasValue && sourceName != targetName
+            && !string.IsNullOrWhiteSpace(rumorText);
         if (GUILayout.Button("Create Rumor", GUILayout.Height(64f)))
             SubmitRumor();
         GUI.enabled = previousEnabled;
 
         GUILayout.Space(14f);
         GUILayout.Label(
-            "Player action: choose Tell Rumor from the inventory Actions menu "
-                + "or the U radial wheel, select a nearby NPC, and enter the "
+            "Choose Tell Rumor from the inventory Actions menu "
+                + "or the player radial wheel, select a nearby NPC, and enter the "
                 + "rumor in Silverpine's standalone text prompt. No dialogue "
                 + "is opened. The NPC's one-line reaction and feeling are "
                 + "saved with the rumor.",
-            WrappedBoxStyle(),
+            wrappedBox,
             GUILayout.MinHeight(90f));
         GUILayout.EndScrollView();
     }
@@ -318,22 +334,15 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
     private void DrawNpcDropdown(
         string label,
         ref NPCName? selectedName,
-        List<NeuralNPC> loadedNpcs,
         OpenDropdown dropdown)
     {
         GUILayout.BeginVertical(GUI.skin.box);
         GUILayout.Label(label);
-        NPCName? selection = selectedName;
-        NeuralNPC? selected = selection.HasValue
-            ? loadedNpcs.FirstOrDefault(
-                npc => npc.npcName == selection.Value)
-            : null;
-        string selectedLabel = selected == null
-            ? "Select an NPC ▼"
-            : FormatNpc(selected) + " ▼";
+        string selectedLabel = selectedName.HasValue && options.TryGetValue(selectedName.Value, out var option)
+            ? option.Button : "Select an NPC ▼";
         if (GUILayout.Button(
                 selectedLabel,
-                WrappedButtonStyle(),
+                wrappedButton,
                 GUILayout.Height(56f),
                 GUILayout.ExpandWidth(true)))
         {
@@ -352,16 +361,13 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         if (openDropdown == dropdown)
         {
             GUILayout.Label("Search NPCs");
-            dropdownSearch = GUILayout.TextField(dropdownSearch);
-            IEnumerable<NeuralNPC> matches = loadedNpcs;
-            if (!string.IsNullOrWhiteSpace(dropdownSearch))
+            string search = GUILayout.TextField(dropdownSearch);
+            if (search != dropdownSearch)
             {
-                string search = dropdownSearch.Trim();
-                matches = matches.Where(npc =>
-                    FormatNpc(npc).IndexOf(
-                        search,
-                        StringComparison.OrdinalIgnoreCase) >= 0);
+                dropdownSearch = search;
+                dropdownScrollPosition = Vector2.zero;
             }
+            search = search.Trim();
 
             dropdownScrollPosition.x = 0f;
             dropdownScrollPosition = GUILayout.BeginScrollView(
@@ -371,22 +377,24 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
                 GUIStyle.none,
                 GUI.skin.verticalScrollbar,
                 GUI.skin.box,
-                GUILayout.Height(dropdownSize.y));
+                GUILayout.Height(280f));
             dropdownScrollPosition.x = 0f;
             bool found = false;
-            foreach (NeuralNPC npc in matches)
+            foreach (var npc in loadedNpcs)
             {
+                if (search.Length != 0 && npc.Label.IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
                 found = true;
-                string optionLabel = npc.npcName == selectedName
-                    ? "● " + FormatNpc(npc)
-                    : FormatNpc(npc);
+                string optionLabel = npc.Id == selectedName ? npc.Marked : npc.Label;
                 if (GUILayout.Button(
                         optionLabel,
-                        WrappedButtonStyle(),
-                        GUILayout.Height(46f),
-                        GUILayout.ExpandWidth(true)))
+                        wrappedButton,
+                        npcRowOptions))
                 {
-                    selectedName = npc.npcName;
+                    if (npc.Id == (dropdown == OpenDropdown.Source ? targetName : sourceName))
+                        (sourceName, targetName) = (targetName, sourceName);
+                    else
+                        selectedName = npc.Id;
                     CloseDropdown();
                 }
             }
@@ -404,7 +412,7 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
             : "Force Immediate Delivery ▼";
         if (GUILayout.Button(
                 selectedLabel,
-                WrappedButtonStyle(),
+                wrappedButton,
                 GUILayout.Height(56f),
                 GUILayout.ExpandWidth(true)))
         {
@@ -426,17 +434,17 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         if (deliveryMode != DeliveryMode.AddToQueue
             && GUILayout.Button(
                 "Add to Rumor Queue",
-                WrappedButtonStyle(),
+                wrappedButton,
                 GUILayout.Height(48f),
                 GUILayout.ExpandWidth(true)))
         {
             deliveryMode = DeliveryMode.AddToQueue;
             CloseDropdown();
         }
-        if (deliveryMode != DeliveryMode.ForceImmediately
+        else if (deliveryMode != DeliveryMode.ForceImmediately
             && GUILayout.Button(
                 "Force Immediate Delivery",
-                WrappedButtonStyle(),
+                wrappedButton,
                 GUILayout.Height(48f),
                 GUILayout.ExpandWidth(true)))
         {
@@ -445,54 +453,101 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         }
     }
 
-    private static List<NeuralNPC> GetLoadedNpcs()
+    private sealed class NpcOption
     {
-        if (NeuralNPC.neuralNPCs == null)
-            return new List<NeuralNPC>();
+        internal readonly NPCName Id;
+        internal readonly NeuralNPC Npc;
+        internal readonly string Name;
+        internal readonly bool Sleeping;
+        internal readonly string Label;
+        internal readonly string Button;
+        internal readonly string Marked;
 
-        return NeuralNPC.neuralNPCs.Values
-            .Where(npc => npc != null)
-            .GroupBy(npc => npc.npcName)
-            .Select(group => group.First())
-            .OrderBy(
-                npc => npc.GetFinalName(),
-                StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        internal NpcOption(NeuralNPC npc, string name)
+        {
+            Id = npc.npcName;
+            Npc = npc;
+            Name = name;
+            Sleeping = npc.sleeping;
+            Label = name + " [" + Id + "]" + (Sleeping ? " - sleeping" : "");
+            Button = Label + " ▼";
+            Marked = "● " + Label;
+        }
     }
 
-    private void EnsureSelections(List<NeuralNPC> loadedNpcs)
+    private void RefreshRoster()
     {
-        if (loadedNpcs.Count == 0)
+        var roster = NeuralNPC.neuralNPCs;
+        int count = 0;
+        bool changed = false;
+        if (roster != null)
         {
-            sourceName = null;
-            targetName = null;
+            foreach (var pair in roster)
+            {
+                var npc = pair.Value;
+                if (npc == null || pair.Key != npc.npcName || pair.Key == NPCName.None)
+                    continue;
+                count++;
+                if (options.TryGetValue(pair.Key, out var old) && ReferenceEquals(npc, old.Npc)
+                    && npc.sleeping == old.Sleeping && (!npc.IsCustomNPC() || npc.GetFinalName() == old.Name))
+                    continue;
+                changed = true;
+                break;
+            }
+        }
+        if (!changed && count == loadedNpcs.Count)
             return;
-        }
 
-        if (!sourceName.HasValue
-            || loadedNpcs.All(npc => npc.npcName != sourceName.Value))
+        // A replacement may reuse a custom NPC slot. Never silently send
+        // already typed text to a different character after a roster refresh.
+        if (initializedSelections)
         {
-            sourceName = loadedNpcs[0].npcName;
+            if (sourceName.HasValue && !StillLoaded(sourceName.Value))
+                sourceName = null;
+            if (targetName.HasValue && !StillLoaded(targetName.Value))
+                targetName = null;
+            if (!sourceName.HasValue || !targetName.HasValue)
+                composerStatus = "The NPC list changed. Check both selections before submitting.";
         }
-        if (!targetName.HasValue
-            || loadedNpcs.All(npc => npc.npcName != targetName.Value))
+        options.Clear();
+        loadedNpcs.Clear();
+        if (roster != null)
         {
-            targetName = loadedNpcs
-                .FirstOrDefault(npc => npc.npcName != sourceName.Value)
-                ?.npcName
-                ?? loadedNpcs[0].npcName;
+            foreach (var pair in roster)
+            {
+                var npc = pair.Value;
+                if (npc == null || pair.Key != npc.npcName || pair.Key == NPCName.None)
+                    continue;
+                var option = new NpcOption(npc, npc.GetFinalName());
+                options.Add(pair.Key, option);
+                loadedNpcs.Add(option);
+            }
+        }
+        loadedNpcs.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        if (!initializedSelections && loadedNpcs.Count >= 2)
+        {
+            sourceName = loadedNpcs[0].Id;
+            targetName = loadedNpcs[1].Id;
+            initializedSelections = true;
         }
     }
 
-    private static string FormatNpc(NeuralNPC npc) =>
-        npc.GetFinalName() + " [" + npc.npcName + "]"
-        + (npc.sleeping ? " - sleeping" : "");
+    private bool StillLoaded(NPCName id) =>
+        options.TryGetValue(id, out var option) && ReactionSession.IsCurrent(option.Npc)
+        && option.Npc.npcName == id && option.Name == option.Npc.GetFinalName();
 
     private void SubmitRumor()
     {
         if (!sourceName.HasValue || !targetName.HasValue)
         {
             composerStatus = "Select both a sender and a recipient.";
+            return;
+        }
+
+        if (!StillLoaded(sourceName.Value) || !StillLoaded(targetName.Value))
+        {
+            composerStatus = "The NPC list changed. Check both selections before submitting.";
+            nextRosterCheck = 0f;
             return;
         }
 
@@ -520,7 +575,7 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         GUILayout.BeginHorizontal(GUI.skin.box);
         GUILayout.Label(
             status,
-            WrappedLabelStyle(),
+            wrappedLabel,
             GUILayout.ExpandWidth(true));
         if (activeTab == WindowTab.Settings)
         {
@@ -546,7 +601,7 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         GUILayout.BeginHorizontal(GUI.skin.box, GUILayout.MinHeight(80f));
         GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
         GUILayout.Label(label);
-        GUILayout.Label(description, WrappedLabelStyle());
+        GUILayout.Label(description, wrappedLabel);
         GUILayout.EndVertical();
         string buttonLabel = setting.Value ? "On" : "Off";
         if (GUILayout.Button(
@@ -574,7 +629,7 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         GUILayout.BeginHorizontal(GUI.skin.box, GUILayout.MinHeight(80f));
         GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
         GUILayout.Label(label);
-        GUILayout.Label(description, WrappedLabelStyle());
+        GUILayout.Label(description, wrappedLabel);
         GUILayout.EndVertical();
         if (GUILayout.Button(
                 "-",
@@ -618,17 +673,38 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
 
     private void Save(string message)
     {
-        Plugin.Settings.Save();
+        if (!Plugin.Settings.SaveOnConfigSet)
+            Plugin.Settings.Save();
         settingsStatus = message;
     }
 
     private void Reload()
     {
-        Plugin.Settings.Reload();
-        settingsStatus = "Reloaded the CFG; values apply immediately.";
+        bool autoSave = Plugin.Settings.SaveOnConfigSet;
+        try
+        {
+            Plugin.Settings.SaveOnConfigSet = false;
+            Plugin.Settings.Reload();
+            settingsStatus = "Reloaded the CFG. Values apply immediately.";
+        }
+        catch (Exception error)
+        {
+            Plugin.Log.LogError(error);
+            settingsStatus = "Could not reload the CFG. See the BepInEx log.";
+        }
+        finally
+        {
+            Plugin.Settings.SaveOnConfigSet = autoSave;
+        }
     }
 
     private void RestoreVanillaDefaults()
+    {
+        Plugin.BatchSettingsChanges(ApplyVanillaDefaults);
+        settingsStatus = "Restored Silverpine-equivalent rumor defaults.";
+    }
+
+    private static void ApplyVanillaDefaults()
     {
         Plugin.CustomizationsEnabled.Value = true;
         Plugin.RumorGenerationEnabled.Value = true;
@@ -641,7 +717,6 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         Plugin.DarianIgnoresEarliestHour.Value = true;
         Plugin.PreferNearestRecipient.Value = true;
         Plugin.NpcRumorReactionsEnabled.Value = false;
-        Save("Restored Silverpine-equivalent rumor defaults.");
     }
 
     private void CloseDropdown()
@@ -650,27 +725,6 @@ internal sealed class CustomRumorsWindow : ModToolBehaviour
         dropdownSearch = "";
         dropdownScrollPosition = Vector2.zero;
     }
-
-    private static GUIStyle WrappedLabelStyle() =>
-        new(GUI.skin.label)
-        {
-            wordWrap = true,
-            stretchWidth = true
-        };
-
-    private static GUIStyle WrappedBoxStyle() =>
-        new(GUI.skin.box)
-        {
-            wordWrap = true,
-            stretchWidth = true
-        };
-
-    private static GUIStyle WrappedButtonStyle() =>
-        new(GUI.skin.button)
-        {
-            wordWrap = true,
-            stretchWidth = true
-        };
 
     private void Close()
     {

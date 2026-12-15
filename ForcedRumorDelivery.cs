@@ -3,8 +3,6 @@
 using HarmonyLib;
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace SilverpineMods.CustomRumors;
@@ -14,8 +12,41 @@ internal static class ForcedRumorDelivery
     internal const int MaximumTextLength = 1000;
     internal const string RoutineId =
         Plugin.PluginGuid + ".forced-rumor-delivery";
-    private static readonly ConditionalWeakTable<Rumor, ManualRumorMarker>
-        ManualQueuedRumors = new();
+    // Silverpine leaves currentActiveDialogNeuralNPC set after closing the box.
+    internal static bool InConversation(NeuralNPC npc) =>
+        DialogBox.Instance != null && DialogBox.Instance.isOpen
+        && (ReferenceEquals(NeuralNPC.currentActiveDialogNeuralNPC, npc)
+            || NeuralNPC.multiDialogParticipants?.Contains(npc) == true);
+
+    private static bool TryPrepare(
+        NPCName sourceName, NPCName targetName, string text,
+        out NeuralNPC source, out NeuralNPC target, out string normalizedText, out string status)
+    {
+        source = target = null!;
+        normalizedText = NormalizeText(text);
+        if (!Plugin.CustomizationsEnabled.Value)
+            status = "Enable Customizations before creating a rumor.";
+        else if (normalizedText.Length == 0)
+            status = "Type a rumor first.";
+        else if (normalizedText.Length > MaximumTextLength)
+            status = "Rumors can contain at most " + MaximumTextLength + " characters.";
+        else if (sourceName == NPCName.None || targetName == NPCName.None)
+            status = "Select both a sender and a recipient.";
+        else if (sourceName == targetName)
+            status = "The sender and recipient must be different NPCs.";
+        else if (Player.Instance == null || RumorManager.Instance == null || SerializationManager.loadingSave)
+            status = "Load a game before creating a rumor.";
+        else if (!NeuralNPC.neuralNPCs.TryGetValue(sourceName, out source) || source == null || source.npcName != sourceName)
+            status = "The selected sender is not currently loaded.";
+        else if (!NeuralNPC.neuralNPCs.TryGetValue(targetName, out target) || target == null || target.npcName != targetName)
+            status = "The selected recipient is not currently loaded.";
+        else
+        {
+            status = "";
+            return true;
+        }
+        return false;
+    }
 
     internal static bool TryQueue(
         NPCName sourceName,
@@ -23,54 +54,20 @@ internal static class ForcedRumorDelivery
         string rumorText,
         out string status)
     {
-        string normalizedText = NormalizeText(rumorText);
-        if (normalizedText.Length == 0)
-        {
-            status = "Type the rumor before adding it to the queue.";
+        if (!TryPrepare(sourceName, targetName, rumorText, out var source, out var target,
+                out string normalizedText, out status))
             return false;
-        }
-        if (normalizedText.Length > MaximumTextLength)
-        {
-            status = "Rumors can contain at most " + MaximumTextLength
-                + " characters.";
-            return false;
-        }
-        if (sourceName == targetName)
-        {
-            status = "The sender and recipient must be different NPCs.";
-            return false;
-        }
-        if (RumorManager.Instance == null)
-        {
-            status = "Load a game before adding a rumor to the queue.";
-            return false;
-        }
-        if (!NeuralNPC.neuralNPCs.TryGetValue(
-                sourceName, out NeuralNPC source)
-            || source == null)
-        {
-            status = "The selected sender is not currently loaded.";
-            return false;
-        }
-        if (!NeuralNPC.neuralNPCs.TryGetValue(
-                targetName, out NeuralNPC target)
-            || target == null)
-        {
-            status = "The selected recipient is not currently loaded.";
-            return false;
-        }
 
         var rumor = new Rumor(
             normalizedText,
             new List<NPCName> { targetName });
-        ManualQueuedRumors.Add(rumor, new ManualRumorMarker());
         try
         {
+            ConfigurableRumorRoutinePatch.EnsureBucket(RumorManager.Instance, sourceName);
             RumorManager.Instance.AddRumor(sourceName, rumor);
         }
         catch (Exception exception)
         {
-            ManualQueuedRumors.Remove(rumor);
             Plugin.Log.LogError(
                 "Could not queue a manual rumor from "
                 + source.GetFinalName() + " to " + target.GetFinalName()
@@ -94,46 +91,10 @@ internal static class ForcedRumorDelivery
         string rumorText,
         out string status)
     {
-        string normalizedText = NormalizeText(rumorText);
-        if (normalizedText.Length == 0)
-        {
-            status = "Type the rumor before forcing its delivery.";
+        if (!TryPrepare(sourceName, targetName, rumorText, out var source, out var target,
+                out string normalizedText, out status))
             return false;
-        }
-        if (normalizedText.Length > MaximumTextLength)
-        {
-            status = "Rumors can contain at most " + MaximumTextLength
-                + " characters.";
-            return false;
-        }
-        if (sourceName == targetName)
-        {
-            status = "The sender and recipient must be different NPCs.";
-            return false;
-        }
-        if (Player.Instance == null)
-        {
-            status = "Load a game before forcing a rumor.";
-            return false;
-        }
-        if (!NeuralNPC.neuralNPCs.TryGetValue(
-                sourceName, out NeuralNPC source)
-            || source == null)
-        {
-            status = "The selected sender is not currently loaded.";
-            return false;
-        }
-        if (!NeuralNPC.neuralNPCs.TryGetValue(
-                targetName, out NeuralNPC target)
-            || target == null)
-        {
-            status = "The selected recipient is not currently loaded.";
-            return false;
-        }
-        if (ReferenceEquals(
-                NeuralNPC.currentActiveDialogNeuralNPC, source)
-            || ReferenceEquals(
-                NeuralNPC.currentActiveDialogNeuralNPC, target))
+        if (InConversation(source) || InConversation(target))
         {
             status = "Finish the active conversation involving the sender or "
                 + "recipient first.";
@@ -144,23 +105,19 @@ internal static class ForcedRumorDelivery
             source.GetComponent<NPCRoutineExecutor>();
         NPCRoutineExecutor targetExecutor =
             target.GetComponent<NPCRoutineExecutor>();
-        if (sourceExecutor == null || sourceExecutor.currentRoutine == null)
+        if (!Ready(sourceExecutor) || !sourceExecutor.TryGetComponent(out EntityMover _))
         {
             status = source.GetFinalName()
                 + " is not ready to start a delivery routine.";
             return false;
         }
-        if (targetExecutor == null || targetExecutor.currentRoutine == null)
+        if (!Ready(targetExecutor) || !targetExecutor.TryGetComponent(out EntityMover _))
         {
             status = target.GetFinalName()
                 + " is not ready to receive a rumor.";
             return false;
         }
-        if (sourceExecutor.GetCurrentAndPreOverrideRoutines().Any(
-                routine => routine != null
-                    && string.Equals(
-                        routine.id, RoutineId,
-                        StringComparison.Ordinal)))
+        if (HasForcedRoutine(sourceExecutor))
         {
             status = source.GetFinalName()
                 + " is already carrying a forced rumor.";
@@ -185,7 +142,7 @@ internal static class ForcedRumorDelivery
             {
                 id = RoutineId
             };
-            sourceExecutor.StartOverrideRoutine(routine);
+            StartDelivery(sourceExecutor, routine);
         }
         catch (Exception exception)
         {
@@ -210,8 +167,44 @@ internal static class ForcedRumorDelivery
             .Replace('\n', ' ')
             .Trim();
 
-    internal static bool IsManualQueuedRumor(Rumor? rumor) =>
-        rumor != null && ManualQueuedRumors.TryGetValue(rumor, out _);
+    private static bool Ready(NPCRoutineExecutor executor) =>
+        executor != null && executor.isActiveAndEnabled && executor.currentRoutine != null
+        && executor.pathfindingEntity != null;
+
+    private static bool HasForcedRoutine(NPCRoutineExecutor executor)
+    {
+        if (IsForcedRoutine(executor.currentRoutine))
+            return true;
+        foreach (var suspended in executor.preOverrideRoutines)
+            if (IsForcedRoutine(suspended))
+                return true;
+        return false;
+    }
+
+    internal static void StartDelivery(NPCRoutineExecutor executor, NPCRoutine routine)
+    {
+        // StartOverrideRoutine pushes the current routine before running OnUnset.
+        // Undo just that push if starting fails. An adjacent delivery can also
+        // complete synchronously inside OnSet, legitimately replacing the routine.
+        var previous = executor.currentRoutine;
+        var stack = executor.preOverrideRoutines;
+        var oldTop = stack.First;
+        try
+        {
+            executor.StartOverrideRoutine(routine);
+            if (ReferenceEquals(executor.currentRoutine, previous))
+                throw new InvalidOperationException("The delivery routine did not start.");
+        }
+        catch
+        {
+            if (ReferenceEquals(executor.currentRoutine, previous)
+                && stack.First?.Value == previous && stack.First.Next == oldTop)
+                stack.RemoveFirst();
+            else
+                StopRoutine(routine);
+            throw;
+        }
+    }
 
     internal static bool IsForcedRoutine(NPCRoutine? routine) =>
         routine != null
@@ -231,21 +224,16 @@ internal static class ForcedRumorDelivery
         string rumorText)
     {
         NPCRoutineExecutor sourceExecutor = routine.executor;
+        if (sourceExecutor == null || !ReferenceEquals(sourceExecutor.currentRoutine, routine))
+            return;
         NeuralNPC source = sourceExecutor.neuralNPC;
-        NPCRoutineExecutor targetExecutor =
-            target.GetComponent<NPCRoutineExecutor>();
-        if (source == null || targetExecutor == null
-            || targetExecutor.currentRoutine == null)
+        if (source == null || ReferenceEquals(source, target) || !Ready(sourceExecutor))
         {
+            StopRoutine(routine);
             return;
         }
-        if (ReferenceEquals(
-                NeuralNPC.currentActiveDialogNeuralNPC, source)
-            || ReferenceEquals(
-                NeuralNPC.currentActiveDialogNeuralNPC, target))
-        {
+        if (InConversation(source) || InConversation(target))
             return;
-        }
 
         Vector2Int sourcePosition =
             source.transform.GetVector2IntPosition();
@@ -254,25 +242,24 @@ internal static class ForcedRumorDelivery
         if (!sourcePosition.IsAdjacentOrOnTop(targetPosition))
             return;
 
-        sourceExecutor.GetComponent<EntityMover>().TurnTowards(targetPosition);
-        target.GetComponent<EntityMover>().TurnTowards(sourcePosition);
+        var targetExecutor = target.GetComponent<NPCRoutineExecutor>();
+        if (!Ready(targetExecutor) || !sourceExecutor.TryGetComponent(out EntityMover sourceMover)
+            || !targetExecutor.TryGetComponent(out EntityMover targetMover))
+            return;
+        sourceMover.TurnTowards(targetPosition);
+        targetMover.TurnTowards(sourcePosition);
         sourceExecutor.pathfindingEntity.ClearPathAndDeclareSuccess();
 
         string sourceName = source.GetFinalName();
         string targetName = target.GetFinalName();
+        string telling = "telling " + targetName + ": \"" + rumorText + "\"";
+        string listening = "listening to " + sourceName;
+        string hearing = listening + " tell " + target.Pronouns.Him() + ": \"" + rumorText + "\"";
         sourceExecutor.StartOverrideRoutine(new NPCRoutine(
-            "telling " + targetName + ": \"" + rumorText + "\"",
-            "telling " + targetName + ": \"" + rumorText + "\"",
-            "telling " + targetName + ": \"" + rumorText + "\"",
-            sourcePosition,
+            telling, telling, telling, sourcePosition,
             new RoutineArgument_EndOverrideIf_AfterTurns(10)));
         targetExecutor.StartOverrideRoutine(new NPCRoutine(
-            "listening to " + sourceName + " tell "
-                + target.Pronouns.Him() + ": \"" + rumorText + "\"",
-            "listening to " + sourceName + " tell "
-                + target.Pronouns.Him() + ": \"" + rumorText + "\"",
-            "listening to " + sourceName,
-            targetPosition,
+            hearing, hearing, listening, targetPosition,
             new RoutineArgument_EndOverrideIf_AfterTurns(11)));
 
         string memory = sourceName + " told " + targetName + ": \""
@@ -286,11 +273,7 @@ internal static class ForcedRumorDelivery
             overwrite: false,
             NeuralNPC.AdvancedMemoryElement.MemoryType.Rumor);
 
-        if (!routine.routineArguments.Any(argument =>
-                argument is RoutineArgument_EndOverrideIf_Overridden))
-        {
-            StopRoutine(routine);
-        }
+        StopRoutine(routine);
 
         Plugin.Log.LogInfo(
             "Completed forced rumor delivery from " + sourceName
@@ -309,15 +292,10 @@ internal static class ForcedRumorDelivery
         NPCRoutineExecutor? executor = routine.executor;
         if (executor == null)
             return;
-        if (ReferenceEquals(executor.currentRoutine, routine)
-            || executor.preOverrideRoutines.Contains(routine))
-        {
+        if (executor.preOverrideRoutines.Contains(routine)
+            || (ReferenceEquals(executor.currentRoutine, routine)
+                && executor.preOverrideRoutines.Count > 0))
             executor.StopOverrideRoutine(routine);
-        }
-    }
-
-    private sealed class ManualRumorMarker
-    {
     }
 }
 

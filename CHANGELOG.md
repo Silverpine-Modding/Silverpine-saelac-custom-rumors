@@ -2,6 +2,31 @@
 
 Developed by Saelac with assistance from ChatGPT.
 
+## 1.6.6
+
+- The scheduler skips blocked rumors, keeps temporarily unavailable recipients
+  queued and removes empty entries. Early delivery to Darian now works even
+  with a closer recipient on the same rumor.
+- Avoided per-candidate list construction and sorting, repeated availability
+  checks and unnecessary player visibility tests. The composer reuses NPC
+  labels and styles, and clears a selection if the NPC is replaced.
+- Daily caps now cover overlapping model requests and survive the game's
+  25-memory limit with Modding Tools 1.10.0 or later. Older saves and Modding
+  Tools 1.9.3 use surviving memories and the native daily flag.
+- Kept explicit zero limits disabled in unmarked configs. Retained migration
+  from the old multiple-rumor setting and version 1.2 unlimited configs.
+- Rejected missing or blank model output, the game's example text, self
+  targets and duplicate recipients before they can consume a daily slot.
+- Triggered private reactions after successful delivery. Reactions for the
+  same recipient now run in order, and loading a save discards late replies.
+  Both player and NPC reaction memories keep the first spoken line.
+- Removed the duplicate radial-menu hook. The master switch now hides
+  **Tell Rumor** and blocks new manual deliveries. Player targets are checked
+  again before submission, and failed forced starts restore the routine stack.
+- Closing a conversation now releases the last speaker for forced deliveries.
+- Added headless regression checks for the native Harmony hooks, save
+  compatibility, selection, delivery, reactions and settings migration.
+
 ## 1.6.5
 
 - NPC-to-NPC reaction memories now keep only the first response line, cutting

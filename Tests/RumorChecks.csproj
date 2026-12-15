@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <GameRoot>$(MSBuildProjectDirectory)\..\..\..</GameRoot>
+    <Managed>$(GameRoot)\Silverpine_Data\Managed</Managed>
+    <Core>$(GameRoot)\BepInEx\core</Core>
+    <ModdingToolsAssembly Condition="'$(ModdingToolsAssembly)' == ''">$(GameRoot)\BepInEx\plugins\ModdingTools\ModdingTools.dll</ModdingToolsAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="CustomRumors"><HintPath>..\bin\Release\CustomRumors.dll</HintPath></Reference>
+    <Reference Include="ModdingTools"><HintPath>$(ModdingToolsAssembly)</HintPath></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(Managed)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="netstandard"><HintPath>$(Managed)\netstandard.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine"><HintPath>$(Managed)\UnityEngine.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(Managed)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BepInEx"><HintPath>$(Core)\BepInEx.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(Core)\0Harmony.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

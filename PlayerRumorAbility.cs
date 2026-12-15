@@ -3,7 +3,6 @@
 using HarmonyLib;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
 namespace SilverpineMods.CustomRumors;
@@ -11,68 +10,19 @@ namespace SilverpineMods.CustomRumors;
 [HarmonyPatch(typeof(Player), nameof(Player.GetPlayerAbilities))]
 internal static class AddTellRumorAbilityPatch
 {
-    private static bool logged;
+    private static readonly PlayerAbility_TellRumor Ability = new();
 
+    // AbilityUI and the player radial wheel both render GetPlayerAbilities().
     [HarmonyPostfix]
-    private static void AddAbility(ref List<PlayerAbility> __result)
+    [HarmonyPriority(Priority.Last)]
+    private static void AddAbility(List<PlayerAbility> __result)
     {
-        if (!EnsurePresent(__result) || logged)
+        if (__result == null || !Plugin.CustomizationsEnabled.Value)
             return;
-
-        logged = true;
-        Plugin.Log.LogInfo(
-            "Injected Tell Rumor into Player.GetPlayerAbilities().");
-    }
-
-    internal static bool EnsurePresent(List<PlayerAbility> abilities)
-    {
-        if (abilities.Any(ability => ability is PlayerAbility_TellRumor))
-            return false;
-
-        abilities.Add(new PlayerAbility_TellRumor());
-        return true;
-    }
-}
-
-[HarmonyPatch(typeof(RadialMenuUI), nameof(RadialMenuUI.OpenAndDraw))]
-internal static class DrawTellRumorInPlayerActionWheelPatch
-{
-    private static bool logged;
-
-    [HarmonyPrefix]
-    private static void AddAbility(
-        ref List<ListUIItem_Generic> genericListUIItems)
-    {
-        if (!LooksLikePlayerActionWheel(genericListUIItems)
-            || genericListUIItems.Any(item => item.name == "Tell Rumor"))
-        {
-            return;
-        }
-
-        var ability = new PlayerAbility_TellRumor();
-        genericListUIItems.Add(
-            new ListUIItem_Generic(
-                ability.Name,
-                ability.Icon,
-                ability.Suffix,
-                ability.Callback));
-
-        if (!logged)
-        {
-            logged = true;
-            Plugin.Log.LogInfo(
-                "Drew Tell Rumor in the player-action radial wheel.");
-        }
-    }
-
-    private static bool LooksLikePlayerActionWheel(
-        List<ListUIItem_Generic> items)
-    {
-        return SettingsUI.Instance != null
-            && (Input.GetKeyDown(SettingsUI.Instance.abilitiesKeyCode)
-                || (items.Any(item => item.name == "Sleep On Ground")
-                    && items.Any(item => item.name == "Pass Time")
-                    && items.Any(item => item.name == "Say")));
+        foreach (var ability in __result)
+            if (ability is PlayerAbility_TellRumor)
+                return;
+        __result.Add(Ability);
     }
 }
 
@@ -85,51 +35,57 @@ internal sealed class PlayerAbility_TellRumor : PlayerAbility
     protected override void OnUse()
     {
         base.OnUse();
+        Player player = Player.Instance;
+        if (!IsCurrentPlayer(player) || player.IsInputBlocked())
+            return;
+        var origin = player.transform.GetVector2IntPosition();
         Targetable.StartTargetingMode(
-            IsSelectableNpc,
-            OnTargetSelected,
+            candidate => TryGetNearby(candidate, origin, out _),
+            target => OnTargetSelected(player, target),
             autoSelectSolitary: true);
     }
 
-    private static bool IsSelectableNpc(GameObject candidate)
+    private static bool IsCurrentPlayer(Player player) =>
+        Plugin.CustomizationsEnabled.Value && player != null
+        && ReferenceEquals(player, Player.Instance) && !player.dead && !SerializationManager.loadingSave;
+
+    private static bool TryGetNearby(GameObject candidate, Vector2Int origin, out NeuralNPC npc)
     {
-        if (candidate.GetComponent<NeuralNPC>() == null)
+        npc = null!;
+        if (candidate == null || !candidate.TryGetComponent(out npc)
+            || !npc.isActiveAndEnabled || !ReactionSession.IsCurrent(npc))
             return false;
 
-        Vector2Int candidatePosition =
-            candidate.transform.GetVector2IntPosition();
-        Vector2Int playerPosition =
-            Player.Instance.transform.GetVector2IntPosition();
-        int range = MapZone.GetPositionZoneName(candidatePosition)
-            == MapZone.GetPositionZoneName(playerPosition)
-                ? 2
-                : 1;
-        return Mathf.Abs(candidatePosition.x - playerPosition.x) <= range
-            && Mathf.Abs(candidatePosition.y - playerPosition.y) <= range;
+        var position = candidate.transform.GetVector2IntPosition();
+        int distance = Mathf.Max(Mathf.Abs(position.x - origin.x), Mathf.Abs(position.y - origin.y));
+        return (distance <= 1 || (distance == 2
+                && MapZone.GetPositionZoneName(position) == MapZone.GetPositionZoneName(origin)))
+            && (!candidate.TryGetComponent(out Damagable health) || health.HP > 0);
     }
 
-    private static void OnTargetSelected(Targetable target)
+    private static void OnTargetSelected(Player player, Targetable target)
     {
+        if (!IsCurrentPlayer(player) || player.IsInputBlocked())
+            return;
         if (target == null)
         {
             Notify("There's nobody close enough to tell a rumor.");
             return;
         }
 
-        NeuralNPC npc = target.GetComponent<NeuralNPC>();
-        if (npc == null)
+        if (!target.isActiveAndEnabled
+            || !TryGetNearby(target.gameObject, player.transform.GetVector2IntPosition(), out var npc))
         {
             Notify("The selected target cannot receive a rumor.");
             return;
         }
-        if (PlayerRumorReaction.IsBusy(npc))
+        if (ReactionSession.IsBusy(npc))
         {
             Notify(npc.GetFinalName()
                 + " is still considering the previous rumor.");
             return;
         }
-        if (InferenceServerSetupHandler.Instance == null
-            || !InferenceServerSetupHandler.Instance.modelLoaded)
+        if (!ReactionSession.ModelReady)
         {
             Notify("No AI model has been loaded for the NPC's response.");
             return;
@@ -146,7 +102,19 @@ internal sealed class PlayerAbility_TellRumor : PlayerAbility
             text => !string.IsNullOrWhiteSpace(text)
                 && ForcedRumorDelivery.NormalizeText(text).Length
                     <= ForcedRumorDelivery.MaximumTextLength,
-            text => PlayerRumorReaction.Begin(npc, text));
+            text =>
+            {
+                if (!IsCurrentPlayer(player))
+                    return;
+                if (npc == null || !TryGetNearby(npc.gameObject,
+                    player.transform.GetVector2IntPosition(), out var selected)
+                    || !ReferenceEquals(npc, selected))
+                    Notify("That NPC is no longer nearby.");
+                else if (!ReactionSession.ModelReady || ReactionSession.IsBusy(npc))
+                    Notify("The NPC cannot respond right now.");
+                else
+                    PlayerRumorReaction.Begin(npc, text);
+            });
     }
 
     private static void Notify(string message)
@@ -158,30 +126,27 @@ internal sealed class PlayerAbility_TellRumor : PlayerAbility
 
 internal static class PlayerRumorReaction
 {
-    private static readonly HashSet<NeuralNPC> BusyNpcs = new();
-
-    internal static bool IsBusy(NeuralNPC npc) =>
-        npc != null && BusyNpcs.Contains(npc);
-
     internal static async void Begin(NeuralNPC npc, string rumorText)
     {
-        if (npc == null || !BusyNpcs.Add(npc))
+        if (!Plugin.CustomizationsEnabled.Value || !ReactionSession.IsCurrent(npc)
+            || ReactionSession.IsBusy(npc) || !ReactionSession.ModelReady || Player.Instance == null)
             return;
 
-        string rumor = ForcedRumorDelivery.NormalizeText(rumorText);
-        string npcName = npc.GetFinalName();
-        string playerName = Player.Instance != null
-            ? Player.Instance.playerName
-            : "The player";
-        string receivedMemory = playerName + " told " + npcName
-            + " this rumor: \"" + rumor + "\".";
-        npc.AddThingThatHappened(
-            receivedMemory,
-            overwrite: false,
-            NeuralNPC.AdvancedMemoryElement.MemoryType.Rumor);
-
+        var session = ReactionSession.Start(npc);
+        string npcName = npc.npcName.ToString();
         try
         {
+            string rumor = ForcedRumorDelivery.NormalizeText(rumorText);
+            npcName = npc.GetFinalName();
+            var player = Player.Instance;
+            string playerName = player.playerName;
+            string receivedMemory = playerName + " told " + npcName
+                + " this rumor: \"" + rumor + "\".";
+            npc.AddThingThatHappened(
+                receivedMemory,
+                overwrite: false,
+                NeuralNPC.AdvancedMemoryElement.MemoryType.Rumor);
+
             if (AnimationHelper.Instance != null)
             {
                 AnimationHelper.Instance.SpawnFloatingText(
@@ -190,24 +155,29 @@ internal static class PlayerRumorReaction
             }
 
             string prompt = playerName + " just told you this rumor: \""
-                + rumor + "\". Respond with exactly one short, first-person, "
-                + "in-character sentence that clearly expresses how you feel "
-                + "about the matter. Do not add a speaker label, narration, "
-                + "stage directions, or a second line.";
-            string response = await npc.AskQuestion(
+                + rumor + "\". Respond in character on one line. Express how "
+                + "you feel about the matter directly to " + playerName
+                + ". Do not add a speaker label, narration, stage directions, "
+                + "or a second line.";
+            string rawResponse = await npc.AskQuestion(
                 prompt,
                 deterministic: false,
                 takes: -1,
                 grammar: "root ::= [A-Za-z0-9 .,!?'-]+");
-            response = NormalizeResponse(response);
-            if (response.Length == 0)
+            if (!session.IsActive(npc) || !Plugin.CustomizationsEnabled.Value
+                || !ReferenceEquals(player, Player.Instance))
+                return;
+            string response = NormalizeResponse(rawResponse);
+            string memoryLine = NpcRumorReaction.NormalizeResponseText(
+                NpcRumorReaction.FirstLine(rawResponse), npcName);
+            if (memoryLine.Length == 0)
                 throw new InvalidOperationException(
                     "The NPC model returned an empty rumor response.");
 
             string feelingMemory = "After hearing the rumor from "
                 + playerName + ", " + npcName
                 + " expressed this feeling about the matter: \""
-                + response + "\".";
+                + memoryLine + "\".";
             npc.AddThingThatHappened(
                 feelingMemory,
                 overwrite: false,
@@ -224,6 +194,8 @@ internal static class PlayerRumorReaction
         }
         catch (Exception exception)
         {
+            if (!session.IsActive(npc))
+                return;
             Plugin.Log.LogError(
                 "Could not generate " + npcName
                 + "'s response to the player rumor: " + exception);
@@ -236,7 +208,7 @@ internal static class PlayerRumorReaction
         }
         finally
         {
-            BusyNpcs.Remove(npc);
+            session.Finish(npc);
         }
     }
 

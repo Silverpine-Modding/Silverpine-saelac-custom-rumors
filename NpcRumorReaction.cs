@@ -4,50 +4,71 @@ using HarmonyLib;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
-using UnityEngine;
+using System.Threading.Tasks;
 
 namespace SilverpineMods.CustomRumors;
 
 internal static class NpcRumorReaction
 {
     private const int MaximumAttempts = 2;
-    private static readonly HashSet<NeuralNPC> BusyRecipients = new();
+    private static readonly char[] LineBreaks = { '\r', '\n', '\u0085', '\u2028', '\u2029' };
+    private static readonly Regex Narration = new(@"\*[^*]*\*");
+    private static readonly Regex Spaces = new(@"\s+");
+    private static readonly Regex ObserverLanguage = new(
+        @"\b(overhear(?:d|ing|s)?|observer|onlooker|bystander|spectator|the player|"
+        + @"(?:in front of|within earshot of) (?:a |the |that |this )?stranger|"
+        + @"(?:others?|some(?:one|body)|any(?:one|body)|no one|nobody|"
+        + @"(?:a |the |that |this )?strangers?) (?:else )?(?:can |could |did |might |may |"
+        + @"has |have )?(?:hear(?:d|s|ing)?|listen(?:s|ed|ing)? in))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly FieldInfo? VerbosityField =
         AccessTools.Field(typeof(NeuralNPC), "verbosity");
     private static readonly MethodInfo? IsVerbosityLimitedMethod =
         AccessTools.Method(typeof(NeuralNPC), "IsVerbosityLimited");
 
-    internal static async void Begin(
-        NeuralNPC source,
-        NeuralNPC recipient,
-        string rumorText)
+    internal static void Begin(NeuralNPC source, NeuralNPC recipient, string rumorText)
     {
-        if (!Plugin.CustomizationsEnabled.Value
-            || !Plugin.NpcRumorReactionsEnabled.Value
-            || source == null
-            || recipient == null)
-        {
+        if (!Plugin.CustomizationsEnabled.Value || !Plugin.NpcRumorReactionsEnabled.Value
+            || !ReactionSession.IsCurrent(source) || !ReactionSession.IsCurrent(recipient)
+            || ReferenceEquals(source, recipient) || !ReactionSession.ModelReady)
             return;
-        }
 
         string rumor = ForcedRumorDelivery.NormalizeText(rumorText);
-        if (rumor.Length == 0)
+        if (rumor.Length == 0 || ReactionSession.EnqueueIfBusy(source, recipient, rumor))
             return;
 
-        string sourceName = source.GetFinalName();
-        string recipientName = recipient.GetFinalName();
-        if (!BusyRecipients.Add(recipient))
-        {
-            Plugin.Log.LogWarning(
-                "Skipped NPC rumor reaction because " + recipientName
-                + " is already considering another NPC rumor.");
-            return;
-        }
+        Respond(source, recipient, rumor, ReactionSession.Start(recipient));
+    }
 
+    internal static async void Respond(
+        NeuralNPC source, NeuralNPC recipient, string rumor, ReactionSession session)
+    {
         try
         {
+            do
+            {
+                await RespondOne(source, recipient, rumor, session);
+            }
+            while (session.TryTake(recipient, out source, out rumor));
+        }
+        finally
+        {
+            session.Finish(recipient);
+        }
+    }
+
+    private static async Task RespondOne(
+        NeuralNPC source, NeuralNPC recipient, string rumor, ReactionSession session)
+    {
+        string sourceName = source.npcName.ToString();
+        string recipientName = recipient.npcName.ToString();
+        try
+        {
+            sourceName = source.GetFinalName();
+            recipientName = recipient.GetFinalName();
             int? normalConversationWordCap =
                 GetNormalConversationWordCap(recipient);
             string response = "";
@@ -67,6 +88,9 @@ internal static class NpcRumorReaction
                     grammar: "root ::= [A-Za-z0-9 .,!?'-]+",
                     targetDialogElements: new List<NeuralNPC.DialogElement>(),
                     isAgenticLoop: true);
+                if (!session.IsActive(recipient) || !ReactionSession.IsCurrent(source)
+                    || !Plugin.CustomizationsEnabled.Value || !Plugin.NpcRumorReactionsEnabled.Value)
+                    return;
                 if (TryNormalizeResponse(
                         rawResponse,
                         recipientName,
@@ -74,8 +98,8 @@ internal static class NpcRumorReaction
                         out response,
                         out rejectionReason))
                 {
-                    responseForLog = NormalizeResponseText(
-                        rawResponse, recipientName);
+                    responseForLog = rawResponse.IndexOfAny(LineBreaks) < 0
+                        ? response : NormalizeResponseText(rawResponse, recipientName);
                     break;
                 }
 
@@ -119,10 +143,6 @@ internal static class NpcRumorReaction
                 + "'s private reaction to " + sourceName + "'s rumor: "
                 + exception);
         }
-        finally
-        {
-            BusyRecipients.Remove(recipient);
-        }
     }
 
     private static string BuildPrompt(
@@ -138,8 +158,8 @@ internal static class NpcRumorReaction
             + "'s immediate response directly to " + sourceName
             + ". Only these two NPCs hear the exchange. Regardless of who may "
             + "be nearby, the player and all other people are not participants "
-            + "and must never be mentioned, addressed, shown watching, or "
-            + "described as overhearing it. Respond naturally in character "
+            + "and must never be addressed or described as watching or "
+            + "overhearing it. Respond naturally in character "
             + "as " + recipientName + ", speaking directly to " + sourceName
             + " about the rumor. Express a reaction in the NPC's own voice; "
             + "first-person pronouns are optional. Output only the spoken response: no "
@@ -170,12 +190,7 @@ internal static class NpcRumorReaction
 
         // Cut the memory text before whitespace cleanup erases line boundaries.
         // Ignore leading blank padding, but retain only the first response line.
-        string firstLine = rawResponse.Trim();
-        int newline = firstLine.IndexOfAny(
-            new[] { '\r', '\n', '\u0085', '\u2028', '\u2029' });
-        if (newline >= 0)
-            firstLine = firstLine.Substring(0, newline);
-        string normalized = NormalizeResponseText(firstLine, recipientName);
+        string normalized = NormalizeResponseText(FirstLine(rawResponse), recipientName);
         if (normalized.Length == 0)
             return false;
         if (normalized.Contains('*')
@@ -185,23 +200,16 @@ internal static class NpcRumorReaction
             rejectionReason = "it still contained narration or stage directions";
             return false;
         }
-        if (ContainsObserverLanguage(normalized))
+        if (ObserverLanguage.IsMatch(normalized))
         {
             rejectionReason = "it implied that the player or another observer heard the exchange";
             return false;
         }
-        // Direct dialogue can express a reaction without first-person pronouns.
-        // Their presence or absence does not establish whether text is narration.
-        if (normalConversationWordCap.HasValue)
+        if (normalConversationWordCap is int cap && ExceedsWordCap(normalized, cap))
         {
-            int wordCount = Regex.Matches(normalized, @"\S+").Count;
-            if (wordCount > normalConversationWordCap.Value)
-            {
-                rejectionReason = "it exceeded Silverpine's normal "
-                    + normalConversationWordCap.Value
-                    + "-word conversation limit for this NPC";
-                return false;
-            }
+            rejectionReason = "it exceeded Silverpine's normal "
+                + cap + "-word conversation limit for this NPC";
+            return false;
         }
 
         response = normalized;
@@ -209,38 +217,53 @@ internal static class NpcRumorReaction
         return true;
     }
 
-    private static string NormalizeResponseText(
-        string rawResponse,
-        string recipientName)
+    internal static string FirstLine(string raw)
     {
-        string normalized = ForcedRumorDelivery.NormalizeText(rawResponse);
-        normalized = Regex.Replace(normalized, @"\*[^*]*\*", " ");
-        normalized = Regex.Replace(normalized, @"\s+", " ").Trim();
-        normalized = Regex.Replace(
-            normalized,
-            @"^" + Regex.Escape(recipientName) + @"\s*:\s*",
-            "",
-            RegexOptions.IgnoreCase).Trim();
-        if (normalized.Length >= 2
-            && ((normalized[0] == '"' && normalized[^1] == '"')
-                || (normalized[0] == '“' && normalized[^1] == '”')))
-        {
-            normalized = normalized.Substring(1, normalized.Length - 2)
-                .Trim();
-        }
-
-        return normalized;
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+        string text = raw.Trim();
+        int newline = text.IndexOfAny(LineBreaks);
+        return newline < 0 ? text : text.Substring(0, newline).TrimEnd();
     }
 
-    private static bool ContainsObserverLanguage(string response) =>
-        Regex.IsMatch(
-            response,
-            @"\b(overhear(?:d|ing|s)?|observer|onlooker|bystander|stranger|"
-                + @"spectator|the player|others? (?:can |could |did |might )?"
-                + @"hear(?:d|s|ing)?|(?:someone|somebody|anyone|anybody|"
-                + @"no one|nobody) (?:else )?(?:can |could |did |might |may |"
-                + @"has |have )?hear(?:d|s|ing)?)\b",
-            RegexOptions.IgnoreCase);
+    private static bool ExceedsWordCap(string text, int remaining)
+    {
+        bool inWord = false;
+        foreach (char c in text)
+        {
+            if (char.IsWhiteSpace(c))
+                inWord = false;
+            else if (!inWord)
+            {
+                if (--remaining < 0)
+                    return true;
+                inWord = true;
+            }
+        }
+        return false;
+    }
+
+    internal static string NormalizeResponseText(string text, string recipientName)
+    {
+        if (text.IndexOf('*') >= 0)
+            text = Narration.Replace(text, " ");
+        text = Spaces.Replace(text, " ").Trim();
+        text = Unquote(text);
+        if (text.StartsWith(recipientName, StringComparison.OrdinalIgnoreCase))
+        {
+            int index = recipientName.Length;
+            while (index < text.Length && char.IsWhiteSpace(text[index]))
+                index++;
+            if (index < text.Length && text[index] == ':')
+                text = Unquote(text.Substring(index + 1).Trim());
+        }
+        return text;
+    }
+
+    private static string Unquote(string text) =>
+        text.Length >= 2 && ((text[0] == '"' && text[^1] == '"')
+            || (text[0] == '“' && text[^1] == '”'))
+            ? text.Substring(1, text.Length - 2).Trim() : text;
 
     private static int? GetNormalConversationWordCap(NeuralNPC recipient)
     {
@@ -280,102 +303,43 @@ internal static class NpcRumorReactionPatch
     private static readonly ConditionalWeakTable<
         RoutineArgument_PassOnRumor, ReactionMarker> ReactedDeliveries = new();
 
-    [HarmonyPrefix]
-    [HarmonyPriority(Priority.First)]
-    private static void CaptureSuccessfulDelivery(
-        RoutineArgument_PassOnRumor __instance,
-        NPCName ___targetNPCName,
-        string ___toTell,
-        out ReactionCandidate? __state)
+    // The game writes two rumor memories only on successful delivery. Run
+    // immediately after the second write, never on a vetoed or canceled Check.
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
     {
-        __state = null;
-        if (!Plugin.CustomizationsEnabled.Value
-            || !Plugin.NpcRumorReactionsEnabled.Value
-            || ReactedDeliveries.TryGetValue(__instance, out _))
+        var write = AccessTools.Method(typeof(NeuralNPC), nameof(NeuralNPC.AddThingThatHappened));
+        var delivered = AccessTools.Method(typeof(NpcRumorReactionPatch), nameof(Delivered));
+        int writes = 0;
+        foreach (var instruction in instructions)
         {
-            return;
+            yield return instruction;
+            if (instruction.Calls(write) && ++writes == 2)
+            {
+                yield return new CodeInstruction(OpCodes.Ldarg_0);
+                yield return new CodeInstruction(OpCodes.Call, delivered);
+            }
         }
-
-        NPCRoutine? routine = __instance.routine;
-        if (routine == null
-            || ForcedRumorDelivery.IsForcedRoutine(routine)
-            || routine.executor == null)
-        {
-            return;
-        }
-
-        NPCRoutineExecutor sourceExecutor = routine.executor;
-        NeuralNPC source = sourceExecutor.neuralNPC;
-        if (source == null
-            || !NeuralNPC.neuralNPCs.TryGetValue(
-                ___targetNPCName, out NeuralNPC recipient)
-            || recipient == null
-            || recipient.sleeping
-            || !sourceExecutor.IsCloseForMeeting(recipient)
-            || IFollowingPlayerNPCRoutineArgument
-                .DoesNeuralNPCHaveIFollowingPlayerNPCRoutineArgument(
-                    recipient))
-        {
-            return;
-        }
-
-        Vector2Int sourcePosition =
-            sourceExecutor.transform.GetVector2IntPosition();
-        Vector2Int recipientPosition =
-            recipient.transform.GetVector2IntPosition();
-        if (!sourcePosition.IsAdjacentOrOnTop(recipientPosition))
-            return;
-
-        NPCRoutineExecutor recipientExecutor =
-            recipient.GetComponent<NPCRoutineExecutor>();
-        if (recipientExecutor == null
-            || recipientExecutor.currentRoutine == null
-            || recipientExecutor.currentRoutine
-                .GetRoutineArgument<RoutineArgument_EndOverrideIf_Overridden>()
-                != null)
-        {
-            return;
-        }
-
-        __state = new ReactionCandidate(source, recipient, ___toTell);
+        if (writes != 2)
+            throw new InvalidOperationException("Unexpected native rumor delivery memory writes.");
     }
 
-    [HarmonyPostfix]
-    private static void StartReactionAfterDelivery(
-        RoutineArgument_PassOnRumor __instance,
-        ReactionCandidate? __state)
+    private static readonly FieldInfo Target =
+        AccessTools.Field(typeof(RoutineArgument_PassOnRumor), "targetNPCName");
+    private static readonly FieldInfo Text =
+        AccessTools.Field(typeof(RoutineArgument_PassOnRumor), "toTell");
+
+    private static void Delivered(RoutineArgument_PassOnRumor argument)
     {
-        if (__state == null
-            || ReactedDeliveries.TryGetValue(__instance, out _))
-        {
+        if (!Plugin.CustomizationsEnabled.Value || !Plugin.NpcRumorReactionsEnabled.Value
+            || ReactedDeliveries.TryGetValue(argument, out _))
             return;
-        }
-
-        ReactedDeliveries.Add(__instance, new ReactionMarker());
-        NpcRumorReaction.Begin(
-            __state.Source,
-            __state.Recipient,
-            __state.RumorText);
-    }
-
-    private sealed class ReactionCandidate
-    {
-        internal ReactionCandidate(
-            NeuralNPC source,
-            NeuralNPC recipient,
-            string rumorText)
+        if (NeuralNPC.neuralNPCs.TryGetValue((NPCName)Target.GetValue(argument), out var recipient))
         {
-            Source = source;
-            Recipient = recipient;
-            RumorText = rumorText;
+            ReactedDeliveries.Add(argument, new ReactionMarker());
+            NpcRumorReaction.Begin(argument.routine.executor.neuralNPC, recipient,
+                (string)Text.GetValue(argument));
         }
-
-        internal NeuralNPC Source { get; }
-        internal NeuralNPC Recipient { get; }
-        internal string RumorText { get; }
     }
 
-    private sealed class ReactionMarker
-    {
-    }
+    private sealed class ReactionMarker { }
 }
